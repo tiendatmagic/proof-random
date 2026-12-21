@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "npm --prefix proof-random-web install",
+  "buildCommand": "npm --prefix proof-random-web run build",
+  "outputDirectory": "proof-random-web/dist/ProofRandom/browser",
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
+}
