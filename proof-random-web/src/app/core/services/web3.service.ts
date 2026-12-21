@@ -100,6 +100,11 @@ export class Web3Service {
   private _dashboardStatsCache: Record<string, { stats: DashboardStats; timestamp: number }> = {};
   private _paginatedDrawsCache: Record<string, Record<number, { draws: any[], total: number, timestamp: number }>> = {};
 
+  // Cache provider read-only và thông tin block theo chainId để giảm request RPC thừa
+  private _readOnlyProviders: Record<string, JsonRpcProvider> = {};
+  private _latestBlockCache: Record<string, { number: number; timestamp: number; fetchedAt: number }> = {};
+  private _blockTimestampCache: Record<string, Map<number, number>> = {};
+
   public get historyCacheDraws(): any[] {
     const id = this.configuredChainId().toString();
     return this._allDrawsCache[id] || [];
@@ -464,12 +469,21 @@ export class Web3Service {
     return await ethersProvider.getSigner();
   }
 
+  private getReadOnlyProvider(chainId?: string): JsonRpcProvider {
+    const cid = (chainId || this.configuredChainId()).toString();
+    if (!this._readOnlyProviders[cid]) {
+      const rpcUrl = WEB3_CONFIG.rpcs[cid] || WEB3_CONFIG.rpcs[WEB3_CONFIG.defaultChainId];
+      this._readOnlyProviders[cid] = new JsonRpcProvider(rpcUrl, Number(cid), { staticNetwork: true });
+    }
+    return this._readOnlyProviders[cid];
+  }
+
   public getProvider() {
     const walletProvider = this.modal.getWalletProvider();
     if (walletProvider) {
       return new BrowserProvider(walletProvider as any);
     }
-    return new JsonRpcProvider(this.rpcUrl());
+    return this.getReadOnlyProvider();
   }
 
   public getContract(withSigner: boolean = false): Contract {
@@ -484,8 +498,7 @@ export class Web3Service {
         return new Contract(address, PROOF_RANDOM_ABI, browserProvider.getSigner() as any);
       }
     }
-    const jsonRpcProvider = new JsonRpcProvider(this.rpcUrl());
-    return new Contract(address, PROOF_RANDOM_ABI, jsonRpcProvider);
+    return new Contract(address, PROOF_RANDOM_ABI, this.getReadOnlyProvider());
   }
 
   public async getContractWithSigner(): Promise<Contract> {
@@ -554,7 +567,7 @@ export class Web3Service {
         }
 
         try {
-          const publicProvider = new JsonRpcProvider(this.rpcUrl());
+          const publicProvider = this.getReadOnlyProvider();
           const feeData = await publicProvider.getFeeData();
 
           if (feeData.maxFeePerGas && feeData.maxPriorityFeePerGas) {
@@ -602,9 +615,7 @@ export class Web3Service {
     if (!address || address === '0x0000000000000000000000000000000000000000') {
       return null;
     }
-    const rpcUrl = WEB3_CONFIG.rpcs[chainId] || WEB3_CONFIG.rpcs[WEB3_CONFIG.defaultChainId];
-    const jsonRpcProvider = new JsonRpcProvider(rpcUrl);
-    return new Contract(address, PROOF_RANDOM_ABI, jsonRpcProvider);
+    return new Contract(address, PROOF_RANDOM_ABI, this.getReadOnlyProvider(chainId));
   }
 
   public async detectAndSwitchChain(query: string): Promise<string | null> {
@@ -668,6 +679,237 @@ export class Web3Service {
     }
   }
 
+  private async withRpcRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
+    let lastError: any;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await fn();
+      } catch (err: any) {
+        lastError = err;
+        const msg = (err?.message || err?.toString() || '').toLowerCase();
+        const isRateLimit = msg.includes('429') || msg.includes('too many requests') || msg.includes('rate limit');
+        if (!isRateLimit || attempt === retries) {
+          throw err;
+        }
+        await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  }
+
+  private async runWithConcurrency<T, R>(
+    items: T[],
+    limit: number,
+    worker: (item: T) => Promise<R>
+  ): Promise<R[]> {
+    const results: R[] = new Array(items.length);
+    let nextIndex = 0;
+    const workerCount = Math.max(1, Math.min(limit, items.length));
+
+    const runners = Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const currentIndex = nextIndex++;
+        results[currentIndex] = await worker(items[currentIndex]);
+      }
+    });
+
+    await Promise.all(runners);
+    return results;
+  }
+
+  private async getLatestBlockInfo(provider: any, chainId: string): Promise<{ number: number; timestamp: number }> {
+    const cached = this._latestBlockCache[chainId];
+    if (cached && Date.now() - cached.fetchedAt < 30000) {
+      return { number: cached.number, timestamp: cached.timestamp };
+    }
+
+    const latest = await this.withRpcRetry<any>(() => provider.getBlock('latest'));
+    const info = {
+      number: Number(latest.number),
+      timestamp: Number(latest.timestamp),
+      fetchedAt: Date.now()
+    };
+    this._latestBlockCache[chainId] = info;
+
+    if (!this._blockTimestampCache[chainId]) {
+      this._blockTimestampCache[chainId] = new Map<number, number>();
+    }
+    this._blockTimestampCache[chainId].set(info.number, info.timestamp);
+
+    return { number: info.number, timestamp: info.timestamp };
+  }
+
+  private async getBlockTimestampCached(provider: any, blockNumber: number, chainId: string): Promise<number> {
+    if (!this._blockTimestampCache[chainId]) {
+      this._blockTimestampCache[chainId] = new Map<number, number>();
+    }
+    const cache = this._blockTimestampCache[chainId];
+    const hit = cache.get(blockNumber);
+    if (hit !== undefined) return hit;
+
+    const block = await this.withRpcRetry<any>(() => provider.getBlock(blockNumber));
+    const ts = Number(block.timestamp);
+    cache.set(blockNumber, ts);
+    return ts;
+  }
+
+  private async findBlockNearTimestamp(provider: any, targetTimestamp: number, chainId: string): Promise<number> {
+    const latest = await this.getLatestBlockInfo(provider, chainId);
+    if (!targetTimestamp || targetTimestamp <= 0 || targetTimestamp >= latest.timestamp) {
+      return latest.number;
+    }
+
+    const deployBlock = WEB3_CONFIG.deployBlocks[chainId] || 0;
+    let rate = (chainId === '42161' || chainId === '421614') ? 0.25 : 2;
+    let refBlock = latest.number;
+    let refTime = latest.timestamp;
+
+    for (let i = 0; i < 4; i++) {
+      const timeDiff = refTime - targetTimestamp;
+      const estimatedDiff = Math.round(timeDiff / rate);
+      const guess = Math.max(deployBlock, Math.min(latest.number, refBlock - estimatedDiff));
+
+      if (guess === refBlock) {
+        return guess;
+      }
+
+      const guessTime = await this.getBlockTimestampCached(provider, guess, chainId);
+      if (Math.abs(guessTime - targetTimestamp) <= 1500) {
+        return guess;
+      }
+
+      const blockDelta = refBlock - guess;
+      const timeDelta = refTime - guessTime;
+      if (blockDelta !== 0 && timeDelta !== 0) {
+        const nextRate = timeDelta / blockDelta;
+        if (nextRate > 0) {
+          rate = Math.max(0.1, Math.min(15, nextRate));
+        }
+      }
+
+      refBlock = guess;
+      refTime = guessTime;
+    }
+
+    return refBlock;
+  }
+
+  private async findDrawCreatedEventsForSessions(
+    contract: Contract,
+    sessions: Array<{ requestId: string; timestamp: number }>,
+    chainId: string
+  ): Promise<Record<string, { participants: string[]; txHash: string; blockNumber: number }>> {
+    const result: Record<string, { participants: string[]; txHash: string; blockNumber: number }> = {};
+    if (!sessions.length) return result;
+
+    const provider = contract.runner?.provider;
+    if (!provider) return result;
+
+    const latest = await this.getLatestBlockInfo(provider, chainId);
+    const chunkSize = WEB3_CONFIG.maxLogBlockRange[chainId] || 45000;
+    const deployBlock = WEB3_CONFIG.deployBlocks[chainId] || 0;
+    const targetIds = new Set(sessions.map(s => s.requestId.toString()));
+
+    const sessionsWithTs = sessions.filter(s => s.timestamp && s.timestamp > 0);
+    const fallbackIds = new Set(
+      sessions.filter(s => !s.timestamp || s.timestamp <= 0).map(s => s.requestId.toString())
+    );
+
+    if (sessionsWithTs.length > 0) {
+      const estimated = await this.runWithConcurrency(
+        sessionsWithTs,
+        2,
+        async s => ({
+          requestId: s.requestId.toString(),
+          block: await this.findBlockNearTimestamp(provider, s.timestamp, chainId)
+        })
+      );
+
+      estimated.sort((a, b) => a.block - b.block);
+
+      const maxClusterSpan = Math.floor(chunkSize * 0.65);
+      const clusters: Array<{ minBlock: number; maxBlock: number; ids: string[] }> = [];
+
+      for (const item of estimated) {
+        const last = clusters[clusters.length - 1];
+        if (!last || item.block - last.minBlock > maxClusterSpan) {
+          clusters.push({ minBlock: item.block, maxBlock: item.block, ids: [item.requestId] });
+        } else {
+          last.maxBlock = Math.max(last.maxBlock, item.block);
+          last.ids.push(item.requestId);
+        }
+      }
+
+      const padding = Math.min(10000, Math.floor(chunkSize * 0.2));
+      const ranges: Array<{ fromBlock: number; toBlock: number }> = [];
+
+      for (const cluster of clusters) {
+        let fromBlock = Math.max(deployBlock, cluster.minBlock - padding);
+        const clusterEnd = Math.min(latest.number, cluster.maxBlock + padding);
+
+        while (fromBlock <= clusterEnd) {
+          const toBlock = Math.min(clusterEnd, fromBlock + chunkSize - 1);
+          ranges.push({ fromBlock, toBlock });
+          if (toBlock >= clusterEnd) break;
+          fromBlock = toBlock + 1;
+        }
+      }
+
+      const allFilter = contract['filters']['DrawCreated']();
+      await this.runWithConcurrency(ranges, 2, async range => {
+        try {
+          const logs = await this.withRpcRetry(() =>
+            contract.queryFilter(allFilter, range.fromBlock, range.toBlock)
+          );
+          for (const ev of logs as any[]) {
+            const reqId = ev.args?.requestId?.toString();
+            if (reqId && targetIds.has(reqId) && !result[reqId]) {
+              result[reqId] = {
+                participants: ev.args.participants,
+                txHash: ev.transactionHash,
+                blockNumber: ev.blockNumber
+              };
+            }
+          }
+        } catch (err) {
+          console.warn(`[Web3] Lỗi quét cluster block ${range.fromBlock}-${range.toBlock}:`, err);
+        }
+      });
+
+      for (const s of sessionsWithTs) {
+        const id = s.requestId.toString();
+        if (!result[id]) {
+          fallbackIds.add(id);
+        }
+      }
+    }
+
+    if (fallbackIds.size > 0) {
+      await this.runWithConcurrency(Array.from(fallbackIds), 2, async reqId => {
+        try {
+          const filter = contract['filters']['DrawCreated'](reqId);
+          const events = await this.queryFilterSafe(contract, filter, {
+            stopOnFirstMatch: true,
+            maxChunks: 3,
+            chainId
+          });
+          if (events.length > 0) {
+            const ev = events[0] as any;
+            result[reqId] = {
+              participants: ev.args.participants,
+              txHash: ev.transactionHash,
+              blockNumber: ev.blockNumber
+            };
+          }
+        } catch (logErr) {
+          console.warn(`[Web3] Fallback lấy event DrawCreated thất bại cho ${reqId}:`, logErr);
+        }
+      });
+    }
+
+    return result;
+  }
+
   /**
    * Quét event logs an toàn theo từng chunk block để tránh vượt giới hạn eth_getLogs của RPC
    */
@@ -680,7 +922,7 @@ export class Web3Service {
     const provider = contract.runner?.provider;
     if (!provider) return [];
 
-    const latestBlock = await provider.getBlockNumber();
+    const latestBlock = await this.withRpcRetry(() => provider.getBlockNumber());
     const chunkSize = WEB3_CONFIG.maxLogBlockRange[chainId] || 45000;
     const deployBlock = WEB3_CONFIG.deployBlocks[chainId] || 0;
     const maxChunks = options?.maxChunks ?? 20;
@@ -690,7 +932,7 @@ export class Web3Service {
 
     for (let i = 0; i < maxChunks && toBlock >= deployBlock; i++) {
       const fromBlock = Math.max(deployBlock, toBlock - chunkSize + 1);
-      const logs = await contract.queryFilter(filter, fromBlock, toBlock);
+      const logs = await this.withRpcRetry(() => contract.queryFilter(filter, fromBlock, toBlock));
 
       if (options?.stopOnFirstMatch && logs.length > 0) {
         return logs;
@@ -787,7 +1029,7 @@ export class Web3Service {
       }
 
       const cached = this._drawSessionDetailsCache[chainId][requestId];
-      if (cached && cached.fulfilled && !forceRefresh) {
+      if (cached && cached.fulfilled && cached.blockNumber > 0 && cached.txHash && !forceRefresh) {
         return cached;
       }
 
@@ -800,13 +1042,12 @@ export class Web3Service {
 
       try {
         const contract = this.getContract(false);
-        const filter = contract['filters']['DrawCreated'](requestId);
-        const events = await this.queryFilterSafe(contract, filter, { stopOnFirstMatch: true, maxChunks: 20 });
+        const eventMap = await this.findDrawCreatedEventsForSessions(contract, [sessionData], chainId);
+        const ev = eventMap[requestId.toString()];
 
-        if (events.length > 0) {
-          const ev = events[0] as any;
-          participants = ev.args.participants;
-          txHash = ev.transactionHash;
+        if (ev) {
+          participants = ev.participants;
+          txHash = ev.txHash;
           blockNumber = ev.blockNumber;
         }
       } catch (logErr) {
@@ -856,20 +1097,31 @@ export class Web3Service {
 
       const cache = this._paginatedDrawsCache[chainId][page];
       const CACHE_DURATION = 180000;
+      const isCacheValid =
+        cache &&
+        !forceRefresh &&
+        Date.now() - cache.timestamp < CACHE_DURATION &&
+        cache.draws.every(d => !d.fulfilled || (d.blockNumber > 0 && !!d.txHash));
 
-      if (cache && !forceRefresh && (Date.now() - cache.timestamp < CACHE_DURATION)) {
+      if (isCacheValid) {
         return { draws: cache.draws, total: cache.total };
       }
 
+      if (!this._drawSessionDetailsCache[chainId]) {
+        this._drawSessionDetailsCache[chainId] = {};
+      }
+      if (Object.keys(this._drawSessionDetailsCache[chainId]).length === 0) {
+        this.loadCacheFromSessionStorage();
+      }
+
       const contract = this.getContract(false);
-      const totalBig = await contract['getSessionsCount']();
+      const totalBig = await this.withRpcRetry(() => contract['getSessionsCount']());
       const total = Number(totalBig);
 
       if (total === 0) {
         return { draws: [], total: 0 };
       }
 
-      const draws: any[] = [];
       const startIndex = total - 1 - (page - 1) * limit;
       const endIndex = Math.max(0, startIndex - limit + 1);
 
@@ -878,15 +1130,47 @@ export class Web3Service {
         indices.push(i);
       }
 
-      const idPromises = indices.map(idx => contract['requestIds'](idx));
-      const requestIdsBig = await Promise.all(idPromises);
+      const requestIdsBig = await this.runWithConcurrency(indices, 5, idx =>
+        this.withRpcRetry(() => contract['requestIds'](idx))
+      );
+      const requestIds = requestIdsBig.map(reqId => reqId.toString());
 
-      const detailPromises = requestIdsBig.map(reqId => this.getDrawSessionDetails(reqId.toString()));
-      const details = await Promise.all(detailPromises);
+      const detailById: Record<string, any> = {};
+      const missingIds: string[] = [];
 
-      for (const d of details) {
-        if (d) {
-          draws.push(d);
+      for (const reqId of requestIds) {
+        const cachedDetail = this._drawSessionDetailsCache[chainId][reqId];
+        if (cachedDetail && cachedDetail.fulfilled && cachedDetail.blockNumber > 0 && cachedDetail.txHash && !forceRefresh) {
+          detailById[reqId] = cachedDetail;
+        } else {
+          missingIds.push(reqId);
+        }
+      }
+
+      if (missingIds.length > 0) {
+        const fetchedSessions = (
+          await this.runWithConcurrency(missingIds, 4, id => this.getDrawSession(id))
+        ).filter(Boolean);
+
+        const eventMap = await this.findDrawCreatedEventsForSessions(contract, fetchedSessions, chainId);
+
+        for (const sessionData of fetchedSessions) {
+          const ev = eventMap[sessionData.requestId.toString()];
+          const detailedData = {
+            ...sessionData,
+            participants: ev ? ev.participants : [],
+            txHash: ev ? ev.txHash : '',
+            blockNumber: ev ? ev.blockNumber : 0
+          };
+          detailById[sessionData.requestId.toString()] = detailedData;
+          this._drawSessionDetailsCache[chainId][sessionData.requestId.toString()] = detailedData;
+        }
+      }
+
+      const draws: any[] = [];
+      for (const reqId of requestIds) {
+        if (detailById[reqId]) {
+          draws.push(detailById[reqId]);
         }
       }
 
@@ -1033,7 +1317,7 @@ export class Web3Service {
 
   public async getLinkSubscriptionBalance(): Promise<{ balance: string; subscriptionId: string } | null> {
     try {
-      const rpcProvider = new JsonRpcProvider(this.rpcUrl());
+      const rpcProvider = this.getReadOnlyProvider();
       const proofContract = new Contract(this.contractAddress(), PROOF_RANDOM_ABI, rpcProvider);
 
       const [subId, coordinatorAddress]: [bigint, string] = await Promise.all([
