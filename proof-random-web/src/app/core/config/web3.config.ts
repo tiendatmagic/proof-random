@@ -14,8 +14,18 @@ export const WEB3_CONFIG = {
 
   rpcs: {
     '42161': "https://arb1.arbitrum.io/rpc",
-    '421614': "https://sepolia-rollup.arbitrum.io/rpc"
+    '421614': "https://arbitrum-sepolia-rpc.publicnode.com"
   } as Record<string, string>,
+
+  deployBlocks: {
+    '42161': 535477457,
+    '421614': 0
+  } as Record<string, number>,
+
+  maxLogBlockRange: {
+    '42161': 9000000,
+    '421614': 45000
+  } as Record<string, number>,
 
   explorers: {
     '42161': "https://arbiscan.io",

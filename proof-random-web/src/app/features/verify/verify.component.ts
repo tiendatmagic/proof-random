@@ -432,12 +432,23 @@ export class VerifyComponent implements OnInit {
 
       if (query.startsWith('0x') && query.length === 66) {
         const contract = this.web3Service.getContract(false);
-        const filter = contract['filters']['DrawCreated']();
-        const events = await contract.queryFilter(filter, 0, 'latest');
+        const receipt = await contract.runner?.provider?.getTransactionReceipt(query);
 
-        const targetEvent = events.find(e => e.transactionHash.toLowerCase() === query.toLowerCase());
-        if (targetEvent) {
-          requestId = (targetEvent as any).args.requestId.toString();
+        let foundRequestId = '';
+        if (receipt) {
+          for (const log of receipt.logs) {
+            try {
+              const parsed = contract.interface.parseLog({ topics: [...log.topics], data: log.data });
+              if (parsed && parsed.name === 'DrawCreated') {
+                foundRequestId = parsed.args['requestId'].toString();
+                break;
+              }
+            } catch (e) {}
+          }
+        }
+
+        if (foundRequestId) {
+          requestId = foundRequestId;
         } else {
           this.toastService.showToast('Không tìm thấy phiên bốc thăm tương ứng với Tx Hash này!', 'error');
           this.isVerifying.set(false);

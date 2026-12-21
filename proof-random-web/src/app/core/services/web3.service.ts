@@ -399,7 +399,7 @@ export class Web3Service {
         chainId: hexChainId,
         chainName: 'Arbitrum Sepolia',
         nativeCurrency: { name: 'Arbitrum Sepolia Ether', symbol: 'ETH', decimals: 18 },
-        rpcUrls: ['https://sepolia-rollup.arbitrum.io/rpc', 'https://arbitrum-sepolia-rpc.publicnode.com'],
+        rpcUrls: ['https://arbitrum-sepolia-rpc.publicnode.com', 'https://sepolia-rollup.arbitrum.io/rpc'],
         blockExplorerUrls: ['https://sepolia.arbiscan.io']
       },
       97: {
@@ -668,6 +668,47 @@ export class Web3Service {
     }
   }
 
+  /**
+   * Quét event logs an toàn theo từng chunk block để tránh vượt giới hạn eth_getLogs của RPC
+   */
+  public async queryFilterSafe(
+    contract: Contract,
+    filter: any,
+    options?: { stopOnFirstMatch?: boolean; maxChunks?: number; chainId?: string }
+  ): Promise<any[]> {
+    const chainId = options?.chainId || this.configuredChainId().toString();
+    const provider = contract.runner?.provider;
+    if (!provider) return [];
+
+    const latestBlock = await provider.getBlockNumber();
+    const chunkSize = WEB3_CONFIG.maxLogBlockRange[chainId] || 45000;
+    const deployBlock = WEB3_CONFIG.deployBlocks[chainId] || 0;
+    const maxChunks = options?.maxChunks ?? 20;
+
+    let allLogs: any[] = [];
+    let toBlock = latestBlock;
+
+    for (let i = 0; i < maxChunks && toBlock >= deployBlock; i++) {
+      const fromBlock = Math.max(deployBlock, toBlock - chunkSize + 1);
+      const logs = await contract.queryFilter(filter, fromBlock, toBlock);
+
+      if (options?.stopOnFirstMatch && logs.length > 0) {
+        return logs;
+      }
+
+      if (logs.length > 0) {
+        allLogs = [...logs, ...allLogs];
+      }
+
+      if (fromBlock <= deployBlock) {
+        break;
+      }
+      toBlock = fromBlock - 1;
+    }
+
+    return allLogs;
+  }
+
   public async getAllDrawSessionsFromEvents(forceRefresh = false): Promise<any[]> {
     try {
       const chainId = this.configuredChainId().toString();
@@ -688,7 +729,7 @@ export class Web3Service {
 
       const contract = this.getContract(false);
       const filter = contract['filters']['DrawCreated']();
-      const events = await contract.queryFilter(filter, 0, 'latest');
+      const events = await this.queryFilterSafe(contract, filter, { maxChunks: 25 });
 
       const draws: any[] = [];
       for (const event of events) {
@@ -753,19 +794,23 @@ export class Web3Service {
       const sessionData = await this.getDrawSession(requestId);
       if (!sessionData) return null;
 
-      const contract = this.getContract(false);
-      const filter = contract['filters']['DrawCreated'](requestId);
-      const events = await contract.queryFilter(filter, 0, 'latest');
-
       let participants: string[] = [];
       let txHash = '';
       let blockNumber = 0;
 
-      if (events.length > 0) {
-        const ev = events[0] as any;
-        participants = ev.args.participants;
-        txHash = ev.transactionHash;
-        blockNumber = ev.blockNumber;
+      try {
+        const contract = this.getContract(false);
+        const filter = contract['filters']['DrawCreated'](requestId);
+        const events = await this.queryFilterSafe(contract, filter, { stopOnFirstMatch: true, maxChunks: 20 });
+
+        if (events.length > 0) {
+          const ev = events[0] as any;
+          participants = ev.args.participants;
+          txHash = ev.transactionHash;
+          blockNumber = ev.blockNumber;
+        }
+      } catch (logErr) {
+        console.warn('[Web3] Không thể lấy event DrawCreated cho session:', logErr);
       }
 
       const detailedData = {
@@ -1063,7 +1108,7 @@ export class Web3Service {
       let completedCount = 0;
       try {
         const filter = contract['filters']['DrawFulfilled']();
-        const fulfilledEvents = await contract.queryFilter(filter, 0, 'latest');
+        const fulfilledEvents = await this.queryFilterSafe(contract, filter, { maxChunks: 25 });
         completedCount = fulfilledEvents.length;
       } catch (err) {
         completedCount = recent.filter(r => r.fulfilled).length;
