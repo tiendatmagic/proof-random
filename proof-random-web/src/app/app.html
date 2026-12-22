@@ -1,6 +1,9 @@
 <!-- TOAST NOTIFICATION CONTAINER -->
 <app-toast></app-toast>
 
+<!-- TRANSACTION SUCCESS MODAL -->
+<app-tx-success-modal />
+
 <div
   class="min-h-screen flex flex-col md:flex-row bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 transition-colors duration-300"
 >
@@ -53,7 +56,7 @@
     <!-- GÓC PHẢI: Chọn mạng và Ví kết nối (với Dropdown hoạt động trên mobile) -->
     <div class="flex items-center gap-2">
       <!-- Dropdown Chọn Chain (Mobile) -->
-      <app-network-dropdown [isMobile]="true"></app-network-dropdown>
+      <app-network-selector [isMobile]="true"></app-network-selector>
 
       <!-- Đăng nhập ví / Thông tin ví (Mobile) -->
       <app-wallet-dropdown [isMobile]="true"></app-wallet-dropdown>
@@ -105,7 +108,7 @@
       <!-- WEB3 WALLET CONNECTION -->
       <div class="flex items-center gap-3">
         <!-- Dropdown Chọn Chain -->
-        <app-network-dropdown></app-network-dropdown>
+        <app-network-selector></app-network-selector>
 
         <!-- Đăng nhập ví / Thông tin ví -->
         <app-wallet-dropdown></app-wallet-dropdown>

@@ -4,11 +4,12 @@ import { RouterLink, RouterLinkActive } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { Web3Service } from '../../../core/services/web3.service';
 import { ThemeService } from '../../../core/services/theme.service';
+import { TxSpeedSelectorComponent } from '../tx-speed-selector/tx-speed-selector.component';
 
 @Component({
   selector: 'app-sidebar',
   standalone: true,
-  imports: [CommonModule, RouterLink, RouterLinkActive, FormsModule],
+  imports: [CommonModule, RouterLink, RouterLinkActive, FormsModule, TxSpeedSelectorComponent],
   templateUrl: './sidebar.component.html'
 })
 export class SidebarComponent {

@@ -3,7 +3,8 @@ import { RouterOutlet } from '@angular/router';
 import { CommonModule } from '@angular/common';
 import { Web3Service } from './core/services/web3.service';
 import { ToastComponent } from './shared/components/toast/toast.component';
-import { NetworkDropdownComponent } from './shared/components/network-dropdown/network-dropdown.component';
+import { NetworkSelectorComponent } from './shared/components/network-selector/network-selector.component';
+import { TxSuccessModalComponent } from './shared/components/tx-success-modal/tx-success-modal.component';
 import { WalletDropdownComponent } from './shared/components/wallet-dropdown/wallet-dropdown.component';
 import { SidebarComponent } from './shared/components/sidebar/sidebar.component';
 import { WrongChainBannerComponent } from './shared/components/wrong-chain-banner/wrong-chain-banner.component';
@@ -15,7 +16,8 @@ import { WrongChainBannerComponent } from './shared/components/wrong-chain-banne
     RouterOutlet,
     CommonModule,
     ToastComponent,
-    NetworkDropdownComponent,
+    NetworkSelectorComponent,
+    TxSuccessModalComponent,
     WalletDropdownComponent,
     SidebarComponent,
     WrongChainBannerComponent

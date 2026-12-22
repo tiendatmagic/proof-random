@@ -15,7 +15,7 @@ export class ThemeService {
    * Khởi tạo Light/Dark/Auto Theme từ localStorage
    */
   private initTheme() {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
     const savedTheme = localStorage.getItem('theme') as 'light' | 'dark' | 'auto' | null;
 
     if (savedTheme === 'auto') {
@@ -54,7 +54,7 @@ export class ThemeService {
 
   public setThemeMode(mode: 'light' | 'auto' | 'dark') {
     this.themeMode.set(mode);
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
       localStorage.setItem('theme', mode);
     }
     if (mode === 'auto') {

@@ -15,7 +15,7 @@ export class ToastService {
   private _successTimer: ReturnType<typeof setTimeout> | null = null;
   private _errorTimer: ReturnType<typeof setTimeout> | null = null;
 
-  public showToast(msg: string, type: 'success' | 'error' = 'success') {
+  public showToast(msg: string, type: 'success' | 'error' | 'warning' = 'success') {
     if (type === 'success') {
       if (this._successTimer) clearTimeout(this._successTimer);
       this.successMessage.set(null);
